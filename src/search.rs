@@ -1,6 +1,6 @@
 use crate::{matcher::ScanEvent, *};
 use anyhow::{Context, Result, bail, ensure};
-use exhume_body::Body;
+use exhume_body::{Body, BodyOpenOptions};
 use exhume_filesystem::detected_fs::{
     DetectedFile, DetectedFs, ImageStream, KeyMaterial, detect_filesystem,
     detect_filesystem_from_path,
@@ -75,6 +75,17 @@ impl State {
 /// return `Err`. All workers are joined before this future returns.
 pub async fn search(
     request: SearchRequest,
+    tx: mpsc::Sender<SearchEvent>,
+    cancel: Arc<AtomicBool>,
+) -> Result<SearchSummary> {
+    search_with_options(request, Arc::new(BodyOpenOptions::default()), tx, cancel).await
+}
+
+/// Search with in-memory container credentials shared by the workers. Options
+/// are deliberately separate from the serializable SearchRequest and events.
+pub async fn search_with_options(
+    request: SearchRequest,
+    body_options: Arc<BodyOpenOptions>,
     tx: mpsc::Sender<SearchEvent>,
     cancel: Arc<AtomicBool>,
 ) -> Result<SearchSummary> {
@@ -178,6 +189,47 @@ pub async fn search(
         );
     }
     ensure!(!partitions.is_empty(), "no indexed partitions in scope");
+    let mut index_coverage = Vec::new();
+    let has_reports: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='index_inventory'",
+    )
+    .fetch_one(&mut db)
+    .await?;
+    if has_reports != 0 {
+        let mut ids: Vec<_> = partitions.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            let row = sqlx::query("SELECT r.id,r.status,r.report_json FROM index_inventory i JOIN index_runs r ON r.id=i.run_id WHERE i.evidence_id=? AND i.partition_id=?")
+                .bind(request.evidence_id).bind(id).fetch_optional(&mut db).await?;
+            let coverage = if let Some(row) = row {
+                let report: serde_json::Value =
+                    serde_json::from_str(&row.get::<String, _>("report_json"))?;
+                IndexCoverage {
+                    partition_id: id,
+                    run_id: Some(row.get("id")),
+                    run_status: row.get("status"),
+                    discovery_status: report
+                        .pointer("/walk/status")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("unknown")
+                        .to_owned(),
+                    issues: report
+                        .pointer("/walk/issues")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0),
+                }
+            } else {
+                IndexCoverage {
+                    partition_id: id,
+                    run_id: None,
+                    run_status: "unknown".into(),
+                    discovery_status: "unknown".into(),
+                    issues: 0,
+                }
+            };
+            index_coverage.push(coverage);
+        }
+    }
     if tx
         .send(SearchEvent::Started {
             schema_version: if request.matcher.show_line { 2 } else { 1 },
@@ -185,6 +237,7 @@ pub async fn search(
             source: source.clone(),
             matcher: request.matcher.clone(),
             workers: request.workers,
+            index_coverage: index_coverage.clone(),
         })
         .await
         .is_err()
@@ -196,7 +249,10 @@ pub async fn search(
         stop: AtomicBool::new(false),
         bytes: AtomicU64::new(0),
         hits: AtomicU64::new(0),
-        summary: Mutex::new(SearchSummary::default()),
+        summary: Mutex::new(SearchSummary {
+            index_coverage,
+            ..SearchSummary::default()
+        }),
         started,
         progress: Mutex::new(Instant::now()),
     });
@@ -217,6 +273,7 @@ pub async fn search(
             tx.clone(),
             source.clone(),
         );
+        let body_options = body_options.clone();
         workers.push(tokio::task::spawn_blocking(move || {
             let mut opened: Option<(i64, DetectedFs<ImageStream>)> = None;
             let mut failed_partition: Option<(i64, String)> = None;
@@ -232,7 +289,7 @@ pub async fn search(
                         .as_ref()
                         .is_none_or(|(id, _)| *id != job.partition.id)
                     {
-                        match open_source(&source, &job.partition) {
+                        match open_source(&source, &job.partition, &body_options) {
                             Ok(fs) => {
                                 opened = Some((job.partition.id, fs));
                                 failed_partition = None;
@@ -382,7 +439,11 @@ async fn enqueue(tx: &mpsc::Sender<Job>, job: Job, state: &State) -> bool {
         }
     }
 }
-fn open_source(source: &std::path::Path, partition: &Partition) -> Result<DetectedFs<ImageStream>> {
+fn open_source(
+    source: &std::path::Path,
+    partition: &Partition,
+    options: &BodyOpenOptions,
+) -> Result<DetectedFs<ImageStream>> {
     let path = source.to_str().context("evidence path is not UTF-8")?;
     if partition.folder {
         return detect_filesystem_from_path(path).map_err(|e| anyhow::anyhow!(e.to_string()));
@@ -397,8 +458,8 @@ fn open_source(source: &std::path::Path, partition: &Partition) -> Result<Detect
         })
         .transpose()
         .context("invalid stored BitLocker key")?;
-    let body =
-        Body::try_new(path.to_string(), "auto").map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let body = Body::open(path.to_string(), "auto", options)
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
     detect_filesystem(&body, partition.offset, partition.size, key)
         .map_err(|e| anyhow::anyhow!(e.to_string()))
 }

@@ -56,11 +56,14 @@ impl Fixture {
             None,
         )
         .await;
-        // Folder walking currently deduplicates hard links. Add the second
-        // occurrence that an NTFS-style inventory can contain, without changing
-        // the indexer or relying on directory enumeration order.
-        sqlx::query("INSERT INTO system_files (evidence_id, partition_id, identifier, absolute_path, name, ftype, size, created, modified, accessed, path_key, parent_path_key, depth, is_dir, metadata) SELECT evidence_id, partition_id, identifier, CASE WHEN absolute_path = '/one.bin' THEN '/alias.bin' ELSE '/one.bin' END, CASE WHEN absolute_path = '/one.bin' THEN 'alias.bin' ELSE 'one.bin' END, ftype, size, created, modified, accessed, CASE WHEN absolute_path = '/one.bin' THEN '/alias.bin' ELSE '/one.bin' END, '/', 1, 0, metadata FROM system_files WHERE name IN ('one.bin', 'alias.bin') LIMIT 1")
-            .execute(&pool).await.unwrap();
+        // The common walker indexes both hard-link paths itself.
+        let aliases: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM system_files WHERE name IN ('one.bin', 'alias.bin')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(aliases, 2);
         pool.close().await;
         Self {
             _temp: temp,

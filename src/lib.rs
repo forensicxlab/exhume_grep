@@ -8,7 +8,7 @@ pub mod matcher;
 mod search;
 pub use lines::{LineSpan, MatchingLine};
 pub use matcher::{Encoding, Hit, Matcher, MatcherOptions, Mode, Pattern, Preview, SkippedRange};
-pub use search::search;
+pub use search::{search, search_with_options};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -80,6 +80,15 @@ pub enum Status {
     Cancelled,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct IndexCoverage {
+    pub partition_id: i64,
+    pub run_id: Option<i64>,
+    pub discovery_status: String,
+    pub run_status: String,
+    pub issues: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SearchSummary {
     pub status: Status,
     pub selected_paths: u64,
@@ -92,6 +101,9 @@ pub struct SearchSummary {
     pub limited_files: u64,
     pub elapsed_ms: u64,
     pub first_hit_ms: Option<u64>,
+    /// Coverage of the published source inventory, separate from scan status.
+    #[serde(default)]
+    pub index_coverage: Vec<IndexCoverage>,
 }
 impl Default for SearchSummary {
     fn default() -> Self {
@@ -107,6 +119,7 @@ impl Default for SearchSummary {
             limited_files: 0,
             elapsed_ms: 0,
             first_hit_ms: None,
+            index_coverage: Vec::new(),
         }
     }
 }
@@ -119,6 +132,7 @@ pub enum SearchEvent {
         source: PathBuf,
         matcher: MatcherOptions,
         workers: usize,
+        index_coverage: Vec<IndexCoverage>,
     },
     FileStarted {
         files: Arc<FileGroup>,

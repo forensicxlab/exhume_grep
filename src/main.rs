@@ -1,6 +1,8 @@
 use anyhow::{Context, Result, ensure};
-use clap::{Parser, ValueEnum};
+use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
+use exhume_body::credentials;
 use exhume_grep::*;
+use sqlx::Connection;
 use std::{
     io::{self, IsTerminal, Read, Write},
     path::PathBuf,
@@ -100,7 +102,9 @@ async fn main() -> std::process::ExitCode {
     }
 }
 async fn run() -> Result<u8> {
-    let mut args = Args::parse();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    let matches = password_args(Args::command()).get_matches();
+    let mut args = Args::from_arg_matches(&matches)?;
     if let Some(path) = &args.pattern_file {
         let mut bytes = Vec::new();
         std::fs::File::open(path)
@@ -147,13 +151,43 @@ async fn run() -> Result<u8> {
     request.files_only = args.files_with_matches;
     request.max_hits = args.max_hits;
     request.max_hits_per_file = args.max_hits_per_file;
+    let source = match &request.source {
+        Some(path) => path.clone(),
+        None => {
+            let options = sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&request.database)
+                .read_only(true)
+                .create_if_missing(false);
+            let mut db = sqlx::SqliteConnection::connect_with(&options)
+                .await
+                .context("open existing index read-only")?;
+            let path = sqlx::query_scalar::<_, String>("SELECT path FROM evidence WHERE id = ?")
+                .bind(request.evidence_id)
+                .fetch_optional(&mut db)
+                .await?
+                .context("evidence ID does not exist")?;
+            PathBuf::from(path)
+        }
+    };
+    let body_options = Arc::new(
+        credentials::read_open_options(
+            source.to_str().context("evidence path is not UTF-8")?,
+            "auto",
+            matches
+                .get_one::<String>("password_file")
+                .map(String::as_str),
+            matches.get_flag("password_stdin"),
+        )
+        .map_err(anyhow::Error::msg)?,
+    );
     let cancel = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGINT, cancel.clone())?;
     #[cfg(unix)]
     signal_hook::flag::register(signal_hook::consts::SIGTERM, cancel.clone())?;
     let (tx, mut rx) = mpsc::channel(128);
     let token = cancel.clone();
-    let task = tokio::spawn(async move { search(request, tx, token).await });
+    let task =
+        tokio::spawn(async move { search_with_options(request, body_options, tx, token).await });
     let color = match args.color {
         Color::Always => true,
         Color::Never => false,
@@ -181,6 +215,19 @@ async fn run() -> Result<u8> {
         }
     }
     let summary = task.await??;
+    if matches!(args.output, Output::Text) {
+        for coverage in &summary.index_coverage {
+            if coverage.discovery_status != "complete" {
+                log::warn!(
+                    "Partition {} has {} index coverage ({} recorded issues, run {:?}). Search covers indexed files only.",
+                    coverage.partition_id,
+                    coverage.discovery_status,
+                    coverage.issues,
+                    coverage.run_id
+                );
+            }
+        }
+    }
     if let Some(error) = write_error
         && error.kind() != io::ErrorKind::BrokenPipe
     {
@@ -189,6 +236,14 @@ async fn run() -> Result<u8> {
     Ok(match summary.status {
         Status::Cancelled => 130,
         Status::Incomplete | Status::Limited => 2,
+        Status::Complete
+            if summary
+                .index_coverage
+                .iter()
+                .any(|part| part.discovery_status != "complete") =>
+        {
+            2
+        }
         Status::Complete if summary.hits == 0 => 1,
         Status::Complete => 0,
     })
@@ -277,15 +332,15 @@ fn render(
             Ok(())
         }
         SearchEvent::FileError { file, message } => {
-            eprintln!("file {}: {}", file.id, quoted(message));
+            log::warn!("file {}: {}", file.id, quoted(message));
             Ok(())
         }
         SearchEvent::SourceError { message, .. } => {
-            eprintln!("source: {}", quoted(message));
+            log::error!("source: {}", quoted(message));
             Ok(())
         }
         SearchEvent::SkippedRange { files, range } => {
-            eprintln!(
+            log::warn!(
                 "file {}: skipped bytes {}..{} ({:?}, alignment {}): {}",
                 files.file.id,
                 range.offset,
@@ -311,4 +366,24 @@ fn render(
         }
         _ => Ok(()),
     }
+}
+
+/// Register this executable's mutually exclusive container-password sources.
+fn password_args(command: clap::Command) -> clap::Command {
+    command
+        .arg(
+            clap::Arg::new("password_file")
+                .long("password-file")
+                .global(true)
+                .value_name("PATH")
+                .conflicts_with("password_stdin")
+                .help("Read the image container password from a file; remove one trailing line ending."),
+        )
+        .arg(
+            clap::Arg::new("password_stdin")
+                .long("password-stdin")
+                .global(true)
+                .action(clap::ArgAction::SetTrue)
+                .help("Read the image container password from stdin; remove one trailing line ending."),
+        )
 }
