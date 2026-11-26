@@ -744,7 +744,11 @@ impl Line {
 // Invalid units become invalid UTF-8 bytes, never replacement characters or
 // deleted text. Unicode regex atoms cannot match across those barriers.
 fn decode_utf16(raw: &[u8], encoding: Encoding) -> Vec<u8> {
-    let units = raw.chunks_exact(2).map(|p| encoding.unit([p[0], p[1]]));
+    let units = raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|p| encoding.unit([p[0], p[1]]));
     let mut output = Vec::with_capacity(raw.len());
     for scalar in char::decode_utf16(units) {
         match scalar {

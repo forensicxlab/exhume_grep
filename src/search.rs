@@ -594,17 +594,26 @@ fn process_job(
                     )
                 }
                 ScanEvent::Hit(hit) => {
-                    let reserved =
-                        state
-                            .hits
-                            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                                if request.max_hits.is_some_and(|max| n >= max) {
-                                    None
-                                } else {
-                                    n.checked_add(1)
-                                }
-                            });
-                    let Ok(previous) = reserved else {
+                    // Reserve atomically on Rust 1.92; try_update requires a newer compiler.
+                    let mut observed = state.hits.load(Ordering::Relaxed);
+                    let reserved = loop {
+                        if request.max_hits.is_some_and(|max| observed >= max) {
+                            break None;
+                        }
+                        let Some(next) = observed.checked_add(1) else {
+                            break None;
+                        };
+                        match state.hits.compare_exchange_weak(
+                            observed,
+                            next,
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                        ) {
+                            Ok(previous) => break Some(previous),
+                            Err(current) => observed = current,
+                        }
+                    };
+                    let Some(previous) = reserved else {
                         discard_context = true;
                         limited = true;
                         state.stop.store(true, Ordering::Relaxed);

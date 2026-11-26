@@ -55,7 +55,8 @@ impl Fixture {
             None,
             None,
         )
-        .await;
+        .await
+        .unwrap();
         // The common walker indexes both hard-link paths itself.
         let aliases: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM system_files WHERE name IN ('one.bin', 'alias.bin')",
