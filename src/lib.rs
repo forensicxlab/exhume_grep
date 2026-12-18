@@ -13,6 +13,14 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// A recursive scope over normalized indexed paths, never host filesystem paths.
+/// `None` applies the directory to all selected partitions. `/` selects a root.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DirectoryScope {
+    pub path: String,
+    pub partition_id: Option<i64>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SearchRequest {
     pub database: PathBuf,
@@ -21,6 +29,10 @@ pub struct SearchRequest {
     pub source: Option<PathBuf>,
     pub partition_ids: Vec<i64>,
     pub directory: Option<String>,
+    /// Union of recursive directory scopes (at most 128). Empty selects all.
+    /// If `directory` is also set, it further restricts this union.
+    #[serde(default)]
+    pub directories: Vec<DirectoryScope>,
     /// Regular expressions matched against normalized indexed paths.
     pub include_paths: Vec<String>,
     pub exclude_paths: Vec<String>,
@@ -40,6 +52,7 @@ impl SearchRequest {
             source: None,
             partition_ids: Vec::new(),
             directory: None,
+            directories: Vec::new(),
             include_paths: Vec::new(),
             exclude_paths: Vec::new(),
             min_size: None,

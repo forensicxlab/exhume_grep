@@ -55,8 +55,9 @@ struct Args {
     mode: Mode,
     #[arg(long, value_enum, default_value = "utf8")]
     encoding: Charset,
+    /// Recursively search this indexed directory (repeatable; union of roots).
     #[arg(long)]
-    directory: Option<String>,
+    directory: Vec<String>,
     /// Include normalized indexed paths matching this regex (repeatable).
     #[arg(long = "include")]
     include: Vec<String>,
@@ -142,7 +143,14 @@ async fn run() -> Result<u8> {
     let mut request = SearchRequest::new(args.database, args.evidence_id, matcher);
     request.source = args.body;
     request.partition_ids = args.partition_id;
-    request.directory = args.directory;
+    request.directories = args
+        .directory
+        .into_iter()
+        .map(|path| DirectoryScope {
+            path,
+            partition_id: None,
+        })
+        .collect();
     request.include_paths = args.include;
     request.exclude_paths = args.exclude;
     request.min_size = args.min_size;

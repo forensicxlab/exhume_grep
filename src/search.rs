@@ -9,7 +9,7 @@ use exhume_filesystem::filesystem::FileCommon;
 use exhume_filesystem::{FileIdentity, FileKind, Filesystem};
 use futures_util::TryStreamExt;
 use regex::RegexSet;
-use sqlx::{Connection, Row, SqliteConnection, sqlite::SqliteConnectOptions};
+use sqlx::{Connection, QueryBuilder, Row, Sqlite, SqliteConnection, sqlite::SqliteConnectOptions};
 use std::{
     collections::HashMap,
     io::Read,
@@ -110,6 +110,7 @@ pub async fn search_with_options(
     let include = RegexSet::new(&request.include_paths)?;
     let exclude = RegexSet::new(&request.exclude_paths)?;
     let directory = request.directory.as_deref().map(normalize_path);
+    let directories = normalized_directories(&request.directories)?;
     let options = SqliteConnectOptions::new()
         .filename(&request.database)
         .read_only(true)
@@ -187,6 +188,21 @@ pub async fn search_with_options(
             partitions.contains_key(id),
             "partition {id} is outside the selected evidence"
         );
+    }
+    for scope in &directories {
+        if let Some(id) = scope.partition_id {
+            ensure!(
+                partitions.contains_key(&id),
+                "directory partition {id} is outside the selected evidence/partitions"
+            );
+        }
+    }
+    if !directories.is_empty() && directories.iter().all(|scope| scope.partition_id.is_some()) {
+        partitions.retain(|id, _| {
+            directories
+                .iter()
+                .any(|scope| scope.partition_id == Some(*id))
+        });
     }
     ensure!(!partitions.is_empty(), "no indexed partitions in scope");
     let mut index_coverage = Vec::new();
@@ -322,8 +338,27 @@ pub async fn search_with_options(
         // One streaming query sorts at most once; keyset pagination without a
         // matching index would repeat a full inventory sort for every page.
         let mut group = Vec::new(); let mut group_key: Option<(i64, i64)> = None; let mut worker = 0;
-        let mut rows = sqlx::query("SELECT id, evidence_id, partition_id, identifier, absolute_path, path_key, size, modified, created, json_extract(metadata, '$.header.sequence_number') AS generation FROM system_files WHERE evidence_id = ? AND lower(ftype) IN ('file', 'regular') ORDER BY partition_id, identifier, id")
-            .bind(request.evidence_id).fetch(&mut db);
+        let mut query = QueryBuilder::<Sqlite>::new("SELECT id, evidence_id, partition_id, identifier, absolute_path, path_key, size, modified, created, json_extract(metadata, '$.header.sequence_number') AS generation FROM system_files WHERE evidence_id = ");
+        query.push_bind(request.evidence_id).push(" AND lower(ftype) IN ('file', 'regular')");
+        if let Some(directory) = &directory {
+            query.push(" AND ");
+            push_directory_predicate(&mut query, directory);
+        }
+        if !directories.is_empty() {
+            query.push(" AND (");
+            for (index, scope) in directories.iter().enumerate() {
+                if index > 0 { query.push(" OR "); }
+                query.push("(");
+                if let Some(partition) = scope.partition_id {
+                    query.push("partition_id = ").push_bind(partition).push(" AND ");
+                }
+                push_directory_predicate(&mut query, &scope.path);
+                query.push(")");
+            }
+            query.push(")");
+        }
+        query.push(" ORDER BY partition_id, identifier, id");
+        let mut rows = query.build().fetch(&mut db);
         while let Some(row) = rows.try_next().await? {
                 if state.stopped() || tx.is_closed() { break; }
                 let part = row.get::<i64, _>("partition_id"); let identifier = row.get::<i64, _>("identifier"); let id = row.get::<i64, _>("id");
@@ -333,7 +368,6 @@ pub async fn search_with_options(
                 }
                 let size = row.get::<i64, _>("size"); ensure!(size >= 0, "negative indexed size for file {id}");
                 let path_key = row.get::<String, _>("path_key");
-                if directory.as_ref().is_some_and(|dir| dir != "/" && path_key != *dir && !path_key.starts_with(&format!("{dir}/"))) { continue; }
                 if (!request.include_paths.is_empty() && !include.is_match(&path_key)) || exclude.is_match(&path_key)
                     || request.min_size.is_some_and(|min| (size as u64) < min) || request.max_size.is_some_and(|max| size as u64 > max) { continue; }
                 let key = (part, identifier);
@@ -428,6 +462,57 @@ fn timestamp(value: Option<i64>) -> Option<u64> {
 fn normalize_path(path: &str) -> String {
     let parts: Vec<_> = path.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
     format!("/{}", parts.join("/"))
+}
+
+fn normalized_directories(scopes: &[DirectoryScope]) -> Result<Vec<DirectoryScope>> {
+    ensure!(
+        scopes.len() <= 128,
+        "at most 128 directory scopes are supported"
+    );
+    let mut total = 0usize;
+    scopes
+        .iter()
+        .map(|scope| {
+            total = total.saturating_add(scope.path.len());
+            ensure!(
+                !scope.path.is_empty() && scope.path.len() <= 4096 && total <= 65536,
+                "directory paths must be nonempty, at most 4096 bytes each and 64 KiB combined"
+            );
+            ensure!(
+                !scope.path.contains('\0')
+                    && !scope
+                        .path
+                        .split(['/', '\\'])
+                        .any(|part| matches!(part, "." | "..")),
+                "invalid indexed directory path"
+            );
+            ensure!(
+                scope.partition_id.is_none_or(|id| id > 0),
+                "directory partition IDs must be positive"
+            );
+            Ok(DirectoryScope {
+                path: normalize_path(&scope.path),
+                partition_id: scope.partition_id,
+            })
+        })
+        .collect()
+}
+
+// Bind paths as literal binary ranges: SQL wildcard characters are ordinary
+// filename bytes, /one never includes /one-more, and case remains significant.
+fn push_directory_predicate(query: &mut QueryBuilder<'_, Sqlite>, path: &str) {
+    if path == "/" {
+        query.push("1=1");
+    } else {
+        query
+            .push("(path_key COLLATE BINARY = ")
+            .push_bind(path.to_owned())
+            .push(" OR (path_key COLLATE BINARY >= ")
+            .push_bind(format!("{path}/"))
+            .push(" AND path_key COLLATE BINARY < ")
+            .push_bind(format!("{path}0"))
+            .push("))");
+    }
 }
 async fn enqueue(tx: &mpsc::Sender<Job>, job: Job, state: &State) -> bool {
     let send = tx.send(job);
